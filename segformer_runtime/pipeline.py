@@ -7,10 +7,8 @@ from pathlib import Path
 
 import cv2
 import numpy as np
-import torch
 
 from .geometry import LaneTemporalTracker, detect_lane_pixels
-from .model import infer_mask, load_checkpoint
 from .overlay import draw_overlay
 from .setpoint import build_setpoint_coefficients, calculate_target_guidance
 
@@ -254,6 +252,9 @@ def _open_dataset_writer(path):
 
 
 def run(args):
+    import torch
+    from .model import infer_mask, load_checkpoint
+
     video_path, config_path = resolve_video(args.video, args.video_path, args.config)
 
     if not Path(video_path).exists():
@@ -603,3 +604,4 @@ def build_parser():
 
 def main():
     run(build_parser().parse_args())
+

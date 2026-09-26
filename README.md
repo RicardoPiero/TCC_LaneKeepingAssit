@@ -64,5 +64,48 @@ python main.py --video-path data/raw/video_04.mp4 --config config/test_video_par
 
 ## Câmera em tempo real
 
-python camera_main.py --camera-index 0 --config config/test_video_params.json --target center --camera-width 848 --camera-height 478 --camera-fps 30 --roi-top-left 0 220 --roi-top-right 848 220 --roi-bottom-left 0 360 --roi-bottom-right 848 360 --display-delay 1
+Nesta branch, `camera_main.py` usa **Huateng/MVSDK por padrão**, sem ROS. Escolha
+uma ou duas câmeras com `--camera-count 1` ou `--camera-count 2`.
+
+Instale o SDK do fabricante para o seu sistema/arquitetura e coloque o arquivo
+`mvsdk.py` na raiz do projeto, ou indique sua pasta com `--sdk-dir`. Esses arquivos
+não são instalados pelo `requirements.txt` e não são distribuídos no repositório.
+
+Listar câmeras e números de série, sem carregar o SegFormer:
+
+```bash
+python camera_main.py --list-cameras
+```
+
+Uma câmera (o JSON abaixo é um ponto de partida; ajuste a ROI ao enquadramento real):
+
+```bash
+python camera_main.py --camera-count 1 --camera-index 0 --config config/test_video_params.json --target center --camera-width 848 --camera-height 478 --camera-fps 30 --display-delay 1
+```
+
+Duas câmeras, com os JSONs de calibração de cada enquadramento e os seriais
+retornados por `--list-cameras`:
+
+```bash
+python camera_main.py --camera-count 2 --camera-serial SERIAL_MESTRE --slave-serial SERIAL_ESCRAVA --config config/camera_master.json --slave-config config/camera_slave.json --camera-sync master_strobe --exposure-us 20000 --camera-fps 30
+```
+
+`camera_master.json` e `camera_slave.json` devem ser criados/calibrados por você;
+não são calibrações prontas fornecidas pelo projeto. A ligação STROBE → TRIGGER
+e o modo sem fio de sincronismo (`dual_soft_trigger`) estão explicados no guia.
+
+As duas imagens passam pelo LKAS com ROI, histórico, controlador e exportações
+independentes, compartilhando uma única instância do modelo. São duas estimativas
+separadas; esta integração não faz fusão estéreo nem combina os dois comandos.
+
+Para continuar usando webcam comum, selecione `--camera-backend opencv`:
+
+```bash
+python camera_main.py --camera-backend opencv --camera-index 0 --config config/test_video_params.json --camera-width 848 --camera-height 478
+```
+
+**Instalação Windows/Linux, conexões, calibração e exemplos completos:**
+[Guia de câmeras Huateng](docs/huateng_cameras.md).
+
+Os comandos de vídeo gravado via `main.py` continuam disponíveis e não exigem o SDK.
 
