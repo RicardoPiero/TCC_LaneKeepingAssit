@@ -8,7 +8,7 @@ import time
 
 import cv2
 
-from segformer_runtime import pipeline_control as runtime
+from segformer_runtime import pipeline as runtime
 
 
 class _CameraPath:
