@@ -12,7 +12,11 @@ import torch
 from .geometry import LaneTemporalTracker, detect_lane_pixels
 from .model import infer_mask, load_checkpoint
 from .overlay import draw_overlay
-from .setpoint import build_setpoint_coefficients, calculate_target_guidance
+from .setpoint import (
+    build_setpoint_coefficients,
+    calculate_target_guidance,
+    convert_error_px_to_m,
+)
 
 
 WINDOW_NAME = "LKA - SegFormer-B0"
@@ -31,6 +35,7 @@ DATASET_FIELDS = [
     "vehicle_center_x",
     "target_x",
     "error_px",
+    "error_m",
     "error_threshold_px",
     "command",
     "pseudo_left_offset_px",
@@ -265,6 +270,8 @@ def run(args):
 
     cfg = apply_roi_overrides(load_runtime_config(config_path), args)
     pseudo_left_offset, pseudo_right_offset = resolve_pseudo_offsets(args)
+    if not np.isfinite(args.lane_width_m) or args.lane_width_m <= 0.0:
+        raise ValueError("--lane-width-m deve ser positivo e finito")
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model, image_mean, image_std = load_checkpoint(args.checkpoint, device)
@@ -382,6 +389,22 @@ def run(args):
                     error_threshold_px=args.error_threshold,
                 )
 
+                # Usa a mesma linha de referencia (base da BEV) para erro e
+                # distancia entre bordas. Sem ambas as bordas, nao ha escala.
+                error_m = convert_error_px_to_m(
+                    None if target_x is None else error,
+                    None if left is None else left.x_base,
+                    None if right is None else right.x_base,
+                    lane_width_m=args.lane_width_m,
+                )
+                if args.print_error_m:
+                    print(
+                        f"ERROR_M={error_m:+.6f}"
+                        if error_m is not None
+                        else "ERROR_M=nan",
+                        flush=True,
+                    )
+
                 setpoints = build_setpoint_coefficients(
                     left,
                     right,
@@ -411,7 +434,7 @@ def run(args):
 
                 left_status = "OK" if left is not None else "--"
                 right_status = "OK" if right is not None else "--"
-                target_x_text = "--" if target_x is None else f"{target_x:.1f}"
+                error_m_text = "--" if error_m is None else f"{error_m:+.3f}m"
 
                 source_panel = fit_panel(source_panel)
                 result_panel = fit_panel(result_panel)
@@ -424,9 +447,8 @@ def run(args):
                 put_text(
                     result_panel,
                     "SEGFORMER-B0 - LKAS",
-                    f"target={args.target.upper()} x={target_x_text} | "
-                    f"err={error:+.1f}px | {command} | "
-                    f"L={left_status} R={right_status}",
+                    f"target={args.target.upper()} | erro={error_m_text} | "
+                    f"{command} | L={left_status} R={right_status}",
                 )
                 mosaic = np.hstack((source_panel, result_panel))
 
@@ -449,6 +471,7 @@ def run(args):
                             "vehicle_center_x": round(bev_clahe.shape[1] / 2.0, 6),
                             "target_x": None if target_x is None else round(target_x, 6),
                             "error_px": None if target_x is None else round(error, 6),
+                            "error_m": None if error_m is None else round(error_m, 6),
                             "error_threshold_px": round(abs(args.error_threshold), 6),
                             "command": command,
                             "pseudo_left_offset_px": round(pseudo_left_offset, 6),
@@ -564,6 +587,17 @@ def build_parser():
         choices=["left", "center", "right"],
         default="center",
         help="Trajetoria seguida pelo LKAS",
+    )
+    parser.add_argument(
+        "--lane-width-m",
+        type=float,
+        default=1.0,
+        help="Largura real da pista em metros (padrao: 1.0)",
+    )
+    parser.add_argument(
+        "--print-error-m",
+        action="store_true",
+        help="Imprime por frame ERROR_M=<valor> ou ERROR_M=nan; sem enviar comando de controle",
     )
     parser.add_argument(
         "--error-threshold",
