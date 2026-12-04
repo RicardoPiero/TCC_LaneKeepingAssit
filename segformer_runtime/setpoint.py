@@ -85,3 +85,28 @@ def calculate_target_guidance(
         command = "RETO"
 
     return float(error), target_x, command
+
+
+def convert_error_px_to_m(error_px, left_x_px, right_x_px, lane_width_m=1.0):
+    """Converte o erro lateral de pixels para metros pela largura conhecida da pista.
+
+    As tres medidas em pixels devem corresponder a mesma linha da imagem BEV.
+    O sinal de error_px e preservado (positivo: veiculo a direita do target).
+    Retorna None se alguma borda nao estiver disponivel ou a escala for invalida.
+    """
+    real_width_m = float(lane_width_m)
+    if not np.isfinite(real_width_m) or real_width_m <= 0.0:
+        raise ValueError("lane_width_m deve ser um numero positivo e finito")
+
+    if error_px is None or left_x_px is None or right_x_px is None:
+        return None
+
+    error = float(error_px)
+    left_x = float(left_x_px)
+    right_x = float(right_x_px)
+    width_px = right_x - left_x
+
+    if not np.all(np.isfinite([error, left_x, right_x])) or width_px <= 1.0:
+        return None
+
+    return float(error * real_width_m / width_px)
