@@ -66,3 +66,43 @@ python main.py --video-path data/raw/video_04.mp4 --config config/test_video_par
 
 python camera_main.py --camera-index 0 --config config/test_video_params.json --target center --camera-width 848 --camera-height 478 --camera-fps 30 --roi-top-left 0 220 --roi-top-right 848 220 --roi-bottom-left 0 360 --roi-bottom-right 848 360 --display-delay 1
 
+
+## Erro lateral em metros (somente visao, sem controle)
+
+O `main.py` e o `camera_main.py` executam somente a pipeline de visao.
+As linhas virtuais `left`, `center` e `right` e seus offsets em pixels continuam funcionando.
+Nao sao gerados nem enviados comandos fisicos de direcao.
+
+A pista possui **1,0 metro** de largura real (configuravel por `--lane-width-m`).
+O erro e calculado na base da imagem BEV:
+
+```text
+erro_m = erro_px * largura_real_m / (right.x_base - left.x_base)
+```
+
+O sinal original e mantido: erro positivo significa que o centro do veiculo esta
+a direita da referencia selecionada. A imagem assume que o centro horizontal da BEV
+representa o ponto de referencia do veiculo; essa associacao deve ser verificada
+com a camera instalada. A conversao e uma aproximacao baseada na largura visivel
+e exige validacao geometrica antes de ser tratada como medida de precisao.
+
+Se uma das bordas estiver indisponivel (ou a largura detectada for invalida),
+`error_m` recebe `None` e aparece como `--` na tela, sem inventar uma
+medida. Com `--print-error-m`, a saida textual e `ERROR_M=nan` nesses frames.
+Em frames validos, a saida textual tem o formato `ERROR_M=+0.125000`.
+Nao ha comunicacao com o controlador externo nesta etapa.
+
+### Exemplo com video
+
+```bash
+python main.py --video video_01 --target center --lane-width-m 1.0 --print-error-m --export-dataset experiments/erro_metros.csv
+```
+
+### Exemplo com uma camera OpenCV
+
+```bash
+python camera_main.py --camera-index 0 --config config/test_video_params.json --target left --pseudo-left-offset 20 --lane-width-m 1.0 --print-error-m
+```
+
+O CSV inclui `error_m` e preserva `error_px` apenas para diagnostico.
+Os modulos `controller.py` e `pipeline_control.py` permanecem inalterados.
