@@ -10,9 +10,14 @@ import numpy as np
 import torch
 
 from .geometry import LaneTemporalTracker, detect_lane_pixels
+from .interface import VisionWindow, automatic_csv_path, choose_mode, WIDTH, HEIGHT
 from .model import infer_mask, load_checkpoint
 from .overlay import draw_overlay
-from .setpoint import build_setpoint_coefficients, calculate_target_guidance
+from .setpoint import (
+    build_setpoint_coefficients,
+    calculate_target_guidance,
+    convert_error_px_to_m,
+)
 
 
 WINDOW_NAME = "LKA - SegFormer-B0"
@@ -31,6 +36,7 @@ DATASET_FIELDS = [
     "vehicle_center_x",
     "target_x",
     "error_px",
+    "error_m",
     "error_threshold_px",
     "command",
     "pseudo_left_offset_px",
@@ -50,6 +56,12 @@ DATASET_FIELDS = [
     "right_curvature",
     "processing_ms",
     "runtime_fps",
+]
+
+
+VISION_DATASET_FIELDS = DATASET_FIELDS + [
+    "target_x_m", "vehicle_center_x_m", "lane_width_px", "lane_width_m",
+    "metric_available", "metric_fresh", "actual_fps",
 ]
 
 
@@ -248,12 +260,14 @@ def _open_dataset_writer(path):
     output = Path(path)
     output.parent.mkdir(parents=True, exist_ok=True)
     file_handle = output.open("w", newline="", encoding="utf-8")
-    writer = csv.DictWriter(file_handle, fieldnames=DATASET_FIELDS)
+    writer = csv.DictWriter(file_handle, fieldnames=VISION_DATASET_FIELDS)
     writer.writeheader()
     return file_handle, writer
 
 
 def run(args):
+    if not args.export_dataset:
+        args.export_dataset = automatic_csv_path()
     video_path, config_path = resolve_video(args.video, args.video_path, args.config)
 
     if not Path(video_path).exists():
@@ -265,6 +279,8 @@ def run(args):
 
     cfg = apply_roi_overrides(load_runtime_config(config_path), args)
     pseudo_left_offset, pseudo_right_offset = resolve_pseudo_offsets(args)
+    if not np.isfinite(args.lane_width_m) or args.lane_width_m <= 0.0:
+        raise ValueError("--lane-width-m deve ser positivo e finito")
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model, image_mean, image_std = load_checkpoint(args.checkpoint, device)
@@ -287,7 +303,10 @@ def run(args):
     live_fps = None
     paused = False
     processed_frames = 0
-    mosaic = np.zeros((720, 1280, 3), dtype=np.uint8)
+    mosaic = np.zeros((HEIGHT, WIDTH, 3), dtype=np.uint8)
+    window = None
+    previous_frame_time = None
+    display_data = None
 
     if args.output_video:
         output = Path(args.output_video)
@@ -296,7 +315,7 @@ def run(args):
             str(output),
             cv2.VideoWriter_fourcc(*"mp4v"),
             source_fps if source_fps > 0 else 20.0,
-            (1280, 720),
+            (WIDTH, HEIGHT),
         )
 
     dataset_file, dataset_writer = _open_dataset_writer(args.export_dataset)
@@ -320,6 +339,7 @@ def run(args):
     print("Controles: Q/ESC=sair | ESPACO=pausar/continuar")
 
     try:
+        window = VisionWindow()
         while True:
             if not paused:
                 ok, frame = cap.read()
@@ -382,6 +402,35 @@ def run(args):
                     error_threshold_px=args.error_threshold,
                 )
 
+                # Usa a mesma linha de referencia (base da BEV) para erro e
+                # distancia entre bordas. Sem ambas as bordas, nao ha escala.
+                error_m = convert_error_px_to_m(
+                    None if target_x is None else error,
+                    None if left is None else left.x_base,
+                    None if right is None else right.x_base,
+                    lane_width_m=args.lane_width_m,
+                )
+                left_x = None if left is None else left.x_base
+                right_x = None if right is None else right.x_base
+                vehicle_x = bev_clahe.shape[1] / 2.0
+                target_x_m = convert_error_px_to_m(
+                    None if target_x is None or left_x is None else target_x - left_x,
+                    left_x, right_x, args.lane_width_m,
+                )
+                vehicle_x_m = convert_error_px_to_m(
+                    None if left_x is None else vehicle_x - left_x,
+                    left_x, right_x, args.lane_width_m,
+                )
+                lane_width_px = None if left_x is None or right_x is None else right_x-left_x
+                metric_fresh = error_m is not None and raw_left is not None and raw_right is not None and tracker.left_missing == 0 and tracker.right_missing == 0
+                if args.print_error_m:
+                    print(
+                        f"ERROR_M={error_m:+.6f}"
+                        if error_m is not None
+                        else "ERROR_M=nan",
+                        flush=True,
+                    )
+
                 setpoints = build_setpoint_coefficients(
                     left,
                     right,
@@ -409,26 +458,22 @@ def run(args):
                 )
                 processed_frames += 1
 
-                left_status = "OK" if left is not None else "--"
-                right_status = "OK" if right is not None else "--"
-                target_x_text = "--" if target_x is None else f"{target_x:.1f}"
-
-                source_panel = fit_panel(source_panel)
-                result_panel = fit_panel(result_panel)
-                put_text(
-                    source_panel,
-                    "VIDEO ORIGINAL + ROI",
-                    f"frame {frame_index}/{max(0, total_frames - 1)} | "
-                    f"fonte {source_fps:.1f} FPS | runtime {live_fps:.2f} FPS",
+                now = time.perf_counter()
+                actual_fps = inst_fps if previous_frame_time is None else 1.0 / max(now-previous_frame_time, 1e-6)
+                previous_frame_time = now
+                status = (
+                    "Sem escala: bordas indisponiveis ou invalidas" if error_m is None
+                    else "Estimativa com historico: uma ou mais bordas nao foram atualizadas" if not metric_fresh
+                    else "Medida estimada pela largura real da pista"
                 )
-                put_text(
-                    result_panel,
-                    "SEGFORMER-B0 - LKAS",
-                    f"target={args.target.upper()} x={target_x_text} | "
-                    f"err={error:+.1f}px | {command} | "
-                    f"L={left_status} R={right_status}",
+                display_data = dict(
+                    fps=actual_fps, source_fps=source_fps, target=args.target,
+                    frame=frame_index, target_x=target_x, vehicle_x=vehicle_x,
+                    target_x_m=target_x_m, vehicle_x_m=vehicle_x_m,
+                    error_px=None if target_x is None else error,
+                    error_m=error_m, status=status, paused=paused,
                 )
-                mosaic = np.hstack((source_panel, result_panel))
+                mosaic = window.render(source_panel, result_panel, display_data)
 
                 if video_writer is not None:
                     video_writer.write(mosaic)
@@ -449,6 +494,14 @@ def run(args):
                             "vehicle_center_x": round(bev_clahe.shape[1] / 2.0, 6),
                             "target_x": None if target_x is None else round(target_x, 6),
                             "error_px": None if target_x is None else round(error, 6),
+                            "error_m": None if error_m is None else round(error_m, 6),
+                            "target_x_m": None if target_x_m is None else round(target_x_m, 6),
+                            "vehicle_center_x_m": None if vehicle_x_m is None else round(vehicle_x_m, 6),
+                            "lane_width_px": lane_width_px,
+                            "lane_width_m": args.lane_width_m,
+                            "metric_available": int(error_m is not None),
+                            "metric_fresh": int(metric_fresh),
+                            "actual_fps": round(actual_fps, 6),
                             "error_threshold_px": round(abs(args.error_threshold), 6),
                             "command": command,
                             "pseudo_left_offset_px": round(pseudo_left_offset, 6),
@@ -476,15 +529,22 @@ def run(args):
                             "runtime_fps": round(inst_fps, 6),
                         }
                     )
-                    if processed_frames % 100 == 0:
-                        dataset_file.flush()
+                    dataset_file.flush()
 
-            cv2.imshow(WINDOW_NAME, mosaic)
-            key = cv2.waitKeyEx(args.display_delay if not paused else 30)
-            if key in (27, ord("q"), ord("Q")):
+            if paused and display_data is not None:
+                display_data["paused"] = True
+                mosaic = window.render(source_panel, result_panel, display_data)
+            action, key = window.poll(mosaic, args.display_delay if not paused else 30)
+            if action == "close":
                 break
-            if key == 32:
+            if action == "pause" or key == 32:
                 paused = not paused
+                previous_frame_time = None
+            if action in ("left", "center", "right"):
+                args.target = action
+                # A nova referencia vale a partir do proximo frame processado.
+                paused = False
+                previous_frame_time = None
     finally:
         cap.release()
         if video_writer is not None:
@@ -496,6 +556,8 @@ def run(args):
                 f"Dataset salvo: {args.export_dataset} "
                 f"({processed_frames} frames)"
             )
+        if window is not None:
+            window.close()
         cv2.destroyAllWindows()
 
 
@@ -566,6 +628,17 @@ def build_parser():
         help="Trajetoria seguida pelo LKAS",
     )
     parser.add_argument(
+        "--lane-width-m",
+        type=float,
+        default=1.0,
+        help="Largura real da pista em metros (padrao: 1.0)",
+    )
+    parser.add_argument(
+        "--print-error-m",
+        action="store_true",
+        help="Imprime por frame ERROR_M=<valor> ou ERROR_M=nan; sem enviar comando de controle",
+    )
+    parser.add_argument(
         "--error-threshold",
         type=float,
         default=20.0,
@@ -591,6 +664,16 @@ def build_parser():
         help="Distancia da lane direita para dentro (-X)",
     )
 
+    parser.add_argument("--mode", choices=["menu", "vision", "train"], default="menu",
+                        help="Menu inicial ou acesso direto a visao/treinamento")
+    parser.add_argument("--train-data", default="data/training_lanes",
+                        help="Pasta com imagens BEV e mascaras anotadas")
+    parser.add_argument("--train-stride", type=int, default=30)
+    parser.add_argument("--train-epochs", type=int, default=10)
+    parser.add_argument("--train-batch", type=int, default=2)
+    parser.add_argument("--train-lr", type=float, default=3e-5)
+    parser.add_argument("--train-mask-width", type=int, default=7,
+                        help="Espessura da anotacao das faixas em pixels BEV")
     parser.add_argument("--display-delay", type=int, default=1)
     parser.add_argument("--output-video", default=None)
     parser.add_argument(
@@ -602,4 +685,12 @@ def build_parser():
 
 
 def main():
-    run(build_parser().parse_args())
+    args = build_parser().parse_args()
+    source, config = resolve_video(args.video, args.video_path, args.config)
+    mode = choose_mode(source, cv2.VideoCapture) if args.mode == "menu" else args.mode
+    if mode == "vision":
+        run(args)
+    elif mode == "train":
+        from .training import training_menu
+        training_menu(args, source, config)
+

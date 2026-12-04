@@ -1,4 +1,4 @@
-from segformer_runtime.pipeline_control import main
+from segformer_runtime.pipeline import main
 
 
 if __name__ == "__main__":
